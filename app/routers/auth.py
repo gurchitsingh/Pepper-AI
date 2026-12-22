@@ -71,9 +71,6 @@ def update_me(
             if db.query(User).filter(User.email == new_email, User.id != current_user.id).first():
                 raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email already registered")
             current_user.email = new_email
-            current_user.email_verified = False
-            current_user.email_verified_at = None
-            needs_reverification = True
 
     if "username" in updates and updates["username"] is not None:
         new_username = updates["username"]
@@ -173,7 +170,7 @@ def signup(request: Request, payload: UserSignup, db: Session = Depends(get_db))
         name=payload.name,
         hashed_password=hash_password(payload.password),
         auth_provider="password",
-        email_verified=False,
+        email_verified=True,  # email verification step is turned off
     )
     db.add(user)
     try:
@@ -182,9 +179,6 @@ def signup(request: Request, payload: UserSignup, db: Session = Depends(get_db))
         db.rollback()
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email or username already registered")
     db.refresh(user)
-
-    code = issue_verification_code(db, user)
-    send_verification_code_email(user.email, code)
 
     return Token(
         access_token=create_access_token(user.id),
