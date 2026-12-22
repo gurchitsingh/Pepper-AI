@@ -162,3 +162,14 @@ class ChatMessage(Base):
     web_sources = Column(JSON, nullable=True)
     answer_source = Column(String, nullable=True)  # "saved_content" | "web_search" | "small_talk"
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class McpToken(Base):
+    """The user's MCP link (see app/mcp/tokens.py). One per user; only a hash is kept."""
+
+    __tablename__ = "mcp_tokens"
+
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    token_hash = Column(String, nullable=False, unique=True, index=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+    last_used_at = Column(DateTime(timezone=True), nullable=True)

@@ -8,8 +8,9 @@ from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from sqlalchemy import text
 from app.database import engine
+from app.mcp import http as mcp_http
 from app.rate_limit import limiter
-from app.routers import auth, billing, chat, chat_sessions, folders, insights, saved_items
+from app.routers import auth, billing, chat, chat_sessions, connectors, folders, insights, saved_items
 
 load_dotenv()
 
@@ -28,7 +29,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 BUILD_COMMIT = os.getenv("RENDER_GIT_COMMIT", "dev")
 logging.getLogger(__name__).info("Pepper API starting -- build %s", BUILD_COMMIT)
 
-app = FastAPI()
+app = FastAPI(lifespan=mcp_http.lifespan)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
@@ -52,6 +53,8 @@ app.include_router(insights.router)
 app.include_router(chat.router)
 app.include_router(chat_sessions.router)
 app.include_router(billing.router)
+app.include_router(connectors.router)
+mcp_http.install(app)
 
 @app.get("/health")
 def health_check():
