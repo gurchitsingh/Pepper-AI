@@ -1,388 +1,426 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Link } from "react-router-dom";
-import { AnimatePresence, motion } from "framer-motion";
-import {
-  Camera,
-  Mic,
-  PenLine,
-  FileText,
-  Link2,
-  PlayCircle,
-  Square,
-} from "lucide-react";
-import * as api from "../api/endpoints";
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
+import { Camera, ChevronDown, ClipboardPaste, FileText, Mic, PenLine, X } from "lucide-react";
 import { ApiError } from "../api/client";
+import { listSavedItems, retrySavedItem } from "../api/endpoints";
 import type { SavedItem } from "../api/types";
-import { Sheet } from "../components/Sheet";
-import { relativeTime } from "../lib/format";
+import { useAuth } from "../auth/AuthContext";
+import {
+  applyHeldTitles,
+  extractUrl,
+  flushQueue,
+  holdTitle,
+  readQueue,
+  sendJob,
+  writeQueue,
+  type QueuedJob,
+  type SaveJob,
+} from "../components/save/api";
+import { NoteEditor } from "../components/save/NoteEditor";
+import { RecentSaves } from "../components/save/RecentSaves";
+import { StatusCard } from "../components/save/StatusCard";
+import { VoiceSheet } from "../components/save/VoiceSheet";
 
-type Feedback = { type: "success" | "error"; message: string };
-
-const ENTRY_POINTS = [
-  { id: "link", label: "Link", desc: "Save an article, video, or post", Icon: Link2 },
-  { id: "note", label: "Note", desc: "Write a quick note", Icon: PenLine },
-  { id: "voice", label: "Voice", desc: "Record a voice note", Icon: Mic },
-  { id: "click-picture", label: "Camera", desc: "Take a photo", Icon: Camera },
-  { id: "add-picture", label: "File", desc: "Upload a PDF, DOCX, TXT, or image", Icon: FileText },
-] as const;
-
-type EntryId = (typeof ENTRY_POINTS)[number]["id"];
-
-const ROW_ICON: Record<string, typeof FileText> = {
-  note: PenLine,
-  article: Link2,
-  youtube: PlayCircle,
-  voice_note: Mic,
-  document: FileText,
-  instagram: Link2,
-  tiktok: Link2,
-};
-
-const ROW_LABEL: Record<string, string> = {
-  note: "Note",
-  article: "Link",
-  youtube: "YouTube",
-  voice_note: "Voice",
-  document: "Document",
-  instagram: "Reel",
-  tiktok: "Clip",
-};
-
-const STATUS_BADGE: Record<SavedItem["status"], string> = {
-  ready: "bg-success/15 text-success",
-  pending: "bg-text-secondary/15 text-text-secondary",
-  processing: "bg-tint text-accent-ink",
-  failed: "bg-error/15 text-error",
-};
-
-const STATUS_LABEL: Record<SavedItem["status"], string> = {
-  ready: "Ready",
-  pending: "Pending",
-  processing: "Processing",
-  failed: "Failed",
-};
-
-function detectLinkKind(url: string): string {
-  if (/instagram\.com/i.test(url)) return "Instagram reel";
-  if (/(?:youtube\.com|youtu\.be)/i.test(url)) return "YouTube video";
-  if (/tiktok\.com/i.test(url)) return "TikTok clip";
-  return "Article or page";
-}
-
-function formatClock(totalSeconds: number): string {
-  const m = Math.floor(totalSeconds / 60);
-  const s = Math.floor(totalSeconds % 60);
-  return `${m}:${s.toString().padStart(2, "0")}`;
-}
+const TOAST_MS = 3000;
+const POLL_MS = 3000;
 
 export function Save() {
-  const [openModal, setOpenModal] = useState<EntryId | null>(null);
-  const [feedback, setFeedback] = useState<Feedback | null>(null);
-  const [recording, setRecording] = useState(false);
-  const [recordingSeconds, setRecordingSeconds] = useState(0);
-  const [uploading, setUploading] = useState(false);
-  const [recentItems, setRecentItems] = useState<SavedItem[]>([]);
-  const cameraInputRef = useRef<HTMLInputElement>(null);
-  const galleryInputRef = useRef<HTMLInputElement>(null);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const chunksRef = useRef<Blob[]>([]);
-  const recordingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const { user } = useAuth();
+  const userId = user?.id;
+  const reducedMotion = useReducedMotion();
 
-  const [noteTitle, setNoteTitle] = useState("");
-  const [noteContent, setNoteContent] = useState("");
-  const [linkUrl, setLinkUrl] = useState("");
-  const [submitting, setSubmitting] = useState(false);
+  const [link, setLink] = useState("");
+  const [title, setTitle] = useState("");
+  const [showTitle, setShowTitle] = useState(false);
+  const [file, setFile] = useState<File | null>(null);
+  const [preview, setPreview] = useState<string | null>(null);
+  const [note, setNote] = useState({ title: "", content: "" });
+  const [open, setOpen] = useState<"note" | "voice" | null>(null);
+  const [sheetError, setSheetError] = useState<string | null>(null);
+  const [fieldError, setFieldError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [toast, setToast] = useState<{ id: number; text: string } | null>(null);
+  const [failed, setFailed] = useState<{ job: SaveJob; message: string } | null>(null);
+  const [watchId, setWatchId] = useState<string | null>(null);
+  const [items, setItems] = useState<SavedItem[]>([]);
+  const [queue, setQueue] = useState<QueuedJob[]>([]);
+  const [online, setOnline] = useState(() => navigator.onLine);
 
-  function refreshRecent() {
-    api
-      .listSavedItems()
-      .then((items) => setRecentItems(items.slice(0, 5)))
-      .catch(() => {});
-  }
+  const fileInput = useRef<HTMLInputElement>(null);
+  const cameraInput = useRef<HTMLInputElement>(null);
 
-  useEffect(refreshRecent, []);
+  const showToast = useCallback((text: string) => setToast({ id: Date.now(), text }), []);
 
   useEffect(() => {
-    if (!recording) {
-      if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
-      setRecordingSeconds(0);
-      return;
-    }
-    recordingTimerRef.current = setInterval(() => setRecordingSeconds((s) => s + 1), 1000);
-    return () => {
-      if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
-    };
-  }, [recording]);
+    if (!toast) return;
+    const timer = setTimeout(() => setToast(null), TOAST_MS);
+    return () => clearTimeout(timer);
+  }, [toast]);
 
-  function showFeedback(f: Feedback) {
-    setFeedback(f);
-    setTimeout(() => setFeedback(null), 4000);
-  }
-
-  async function handlePictureChange(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file) return;
-    setUploading(true);
+  const refresh = useCallback(async () => {
     try {
-      const item = await api.uploadSavedItem("document", file, file.name);
-      showFeedback({ type: "success", message: `Saved — Pepper's processing it now (${item.status}).` });
-      refreshRecent();
-    } catch (err) {
-      showFeedback({ type: "error", message: err instanceof ApiError ? err.message : "Couldn't save that — try again" });
-    } finally {
-      setUploading(false);
-    }
-  }
-
-  async function toggleRecording() {
-    if (recording) {
-      mediaRecorderRef.current?.stop();
-      setRecording(false);
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const recorder = new MediaRecorder(stream);
-      chunksRef.current = [];
-      recorder.ondataavailable = (e) => chunksRef.current.push(e.data);
-      recorder.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop());
-        const blob = new Blob(chunksRef.current, { type: "audio/webm" });
-        setUploading(true);
-        try {
-          const item = await api.uploadSavedItem("voice_note", blob, "voice-note.webm");
-          showFeedback({ type: "success", message: `Voice note saved — Pepper's transcribing it now (${item.status}).` });
-          refreshRecent();
-        } catch (err) {
-          showFeedback({ type: "error", message: err instanceof ApiError ? err.message : "Couldn't save that voice note — try again" });
-        } finally {
-          setUploading(false);
-        }
-      };
-      mediaRecorderRef.current = recorder;
-      recorder.start();
-      setRecording(true);
+      const next = await listSavedItems();
+      setItems(userId && (await applyHeldTitles(userId, next)) ? await listSavedItems() : next);
     } catch {
-      showFeedback({ type: "error", message: "Pepper needs microphone access to record" });
+      // keep what is on screen
+    }
+  }, [userId]);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  const reading = items.some((i) => i.status === "pending" || i.status === "processing");
+  useEffect(() => {
+    if (!reading) return;
+    const timer = setInterval(refresh, POLL_MS);
+    return () => clearInterval(timer);
+  }, [reading, refresh]);
+
+  useEffect(() => {
+    async function sync() {
+      setOnline(navigator.onLine);
+      if (!userId) return;
+      setQueue(readQueue(userId));
+      const sent = await flushQueue(userId);
+      setQueue(readQueue(userId));
+      if (sent) {
+        showToast(sent === 1 ? "Queued save sent." : `${sent} queued saves sent.`);
+        void refresh();
+      }
+    }
+    void sync();
+    window.addEventListener("online", sync);
+    window.addEventListener("offline", sync);
+    return () => {
+      window.removeEventListener("online", sync);
+      window.removeEventListener("offline", sync);
+    };
+  }, [userId, refresh, showToast]);
+
+  useEffect(() => {
+    if (!file?.type.startsWith("image/")) return setPreview(null);
+    const url = URL.createObjectURL(file);
+    setPreview(url);
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
+
+  const watched = items.find((i) => i.id === watchId);
+  useEffect(() => {
+    if (watched?.status !== "ready") return;
+    setWatchId(null);
+    showToast("Saved.");
+  }, [watched?.status, showToast]);
+
+  function clearInputs(job: SaveJob) {
+    if (job.kind === "link") setLink("");
+    if (job.kind === "file") setFile(null);
+    if (job.kind === "note") setNote({ title: "", content: "" });
+    else {
+      setTitle("");
+      setShowTitle(false);
     }
   }
 
-  async function handleNoteSubmit(e: FormEvent) {
-    e.preventDefault();
-    if (!noteContent.trim()) return;
-    setSubmitting(true);
+  /** Returns an error message, or null when the save was accepted or queued. */
+  async function save(job: SaveJob): Promise<string | null> {
+    const offlineQueue = () => {
+      if (!userId || (job.kind !== "link" && job.kind !== "note")) return false;
+      const next = [...readQueue(userId), { ...job, id: crypto.randomUUID() }];
+      writeQueue(userId, next);
+      setQueue(next);
+      clearInputs(job);
+      showToast("You're offline. It's queued.");
+      return true;
+    };
+    const offlineMessage = "You're offline. Retry when you're back.";
+
+    setFailed(null);
+    if (!navigator.onLine) return offlineQueue() ? null : offlineMessage;
+
+    setSaving(true);
     try {
-      await api.createNote(noteContent, noteTitle.trim());
-      setNoteTitle("");
-      setNoteContent("");
-      setOpenModal(null);
-      showFeedback({ type: "success", message: "Saved to your library." });
-      refreshRecent();
+      const { item, duplicate } = await sendJob(job);
+      clearInputs(job);
+      if (duplicate) {
+        showToast("Already in your library.");
+      } else {
+        if (userId && job.title && job.kind !== "note") holdTitle(userId, item.id, job.title);
+        if (item.status === "ready") showToast("Saved.");
+        else setWatchId(item.id);
+      }
+      void refresh();
+      return null;
     } catch (err) {
-      showFeedback({ type: "error", message: err instanceof ApiError ? err.message : "Couldn't save that note — try again" });
+      if (!navigator.onLine) return offlineQueue() ? null : offlineMessage;
+      return err instanceof ApiError ? err.message : "Couldn't reach Pepper. Check your connection.";
     } finally {
-      setSubmitting(false);
+      setSaving(false);
     }
   }
 
-  async function handleLinkSubmit(e: FormEvent) {
+  async function saveFromPage(job: SaveJob) {
+    const message = await save(job);
+    if (message) setFailed({ job, message });
+  }
+
+  async function saveFromSheet(job: SaveJob) {
+    setSheetError(null);
+    const message = await save(job);
+    if (message) setSheetError(message);
+    else setOpen(null);
+  }
+
+  function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!linkUrl.trim()) return;
-    setSubmitting(true);
+    if (saving) return;
+    if (file) return void saveFromPage({ kind: "file", blob: file, name: file.name, title: title.trim() });
+    const url = extractUrl(link);
+    if (!url) return setFieldError("That doesn't look like a link. For plain text, use Note.");
+    void saveFromPage({ kind: "link", url, title: title.trim() });
+  }
+
+  async function retryItem(id: string) {
     try {
-      const item = await api.createLinkItem(linkUrl.trim());
-      setLinkUrl("");
-      setOpenModal(null);
-      showFeedback({ type: "success", message: `Saved — Pepper's on it (${item.source_type}).` });
-      refreshRecent();
+      await retrySavedItem(id);
+      setWatchId(id);
+      await refresh();
     } catch (err) {
-      showFeedback({ type: "error", message: err instanceof ApiError ? err.message : "Couldn't save that link — try again" });
-    } finally {
-      setSubmitting(false);
+      showToast(err instanceof ApiError ? err.message : "Couldn't retry. Check your connection.");
     }
   }
 
-  function handleTileTap(id: EntryId) {
-    if (id === "click-picture") {
-      cameraInputRef.current?.click();
-      return;
+  async function paste() {
+    setFieldError(null);
+    try {
+      setLink((await navigator.clipboard.readText()).trim());
+    } catch {
+      setFieldError("Your browser blocked pasting. Long-press the field and paste.");
     }
-    if (id === "add-picture") {
-      galleryInputRef.current?.click();
-      return;
-    }
-    if (id === "voice") {
-      toggleRecording();
-      return;
-    }
-    setOpenModal(id);
   }
+
+  function pickFile(e: ChangeEvent<HTMLInputElement>) {
+    const picked = e.target.files?.[0];
+    e.target.value = "";
+    if (picked) setFile(picked);
+  }
+
+  function openSheet(which: "note" | "voice") {
+    setSheetError(null);
+    setOpen(which);
+  }
+
+  const tiles = [
+    { label: "Note", Icon: PenLine, tap: () => openSheet("note") },
+    { label: "Voice", Icon: Mic, tap: () => openSheet("voice") },
+    { label: "File", Icon: FileText, tap: () => fileInput.current?.click() },
+    { label: "Camera", Icon: Camera, tap: () => cameraInput.current?.click() },
+  ];
+  const busy = saving || watched?.status === "pending" || watched?.status === "processing";
 
   return (
-    <div className="max-w-[600px] mx-auto px-6 flex flex-col gap-6">
-      <h2 className="font-heading text-text-primary text-2xl font-bold">Save</h2>
+    <div className="max-w-[600px] mx-auto px-5 flex flex-col gap-4">
+      <h1 className="font-heading text-text-primary text-[28px] leading-tight font-bold">Save something</h1>
 
-      <input
-        ref={cameraInputRef}
-        type="file"
-        accept="image/*"
-        capture="environment"
-        className="hidden"
-        onChange={handlePictureChange}
-      />
-      <input
-        ref={galleryInputRef}
-        type="file"
-        accept="image/*,.pdf,.doc,.docx,.txt"
-        className="hidden"
-        onChange={handlePictureChange}
-      />
+      {!online && (
+        <p role="status" className="text-text-secondary text-sm">
+          You're offline. Links and notes will wait here and send when you're back.
+        </p>
+      )}
 
-      <AnimatePresence>
-        {feedback && (
-          <motion.p
-            initial={{ opacity: 0, y: -8 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0 }}
-            className={`text-sm ${feedback.type === "success" ? "text-success" : "text-error"}`}
-          >
-            {feedback.message}
-          </motion.p>
-        )}
-      </AnimatePresence>
-
-      <div className="flex flex-col gap-3">
-        <div className="grid grid-cols-5 gap-2">
-          {ENTRY_POINTS.map(({ id, label, desc, Icon }) => {
-            const isRecording = id === "voice" && recording;
-            return (
-              <motion.button
-                key={id}
-                whileTap={{ scale: 0.95 }}
-                onClick={() => handleTileTap(id)}
-                disabled={uploading}
-                title={desc}
-                className="flex flex-col items-center gap-2 py-1 disabled:opacity-50"
-              >
-                <span
-                  className={`w-12 h-12 rounded-full flex items-center justify-center transition-colors ${
-                    isRecording ? "bg-accent text-accent-contrast" : "bg-tint text-accent-ink"
-                  }`}
-                >
-                  {isRecording ? <Square size={16} fill="currentColor" /> : <Icon size={20} strokeWidth={1.75} />}
-                </span>
-                <span className="font-body text-text-primary text-xs font-medium">
-                  {isRecording ? <span className="tabular-nums">{formatClock(recordingSeconds)}</span> : label}
-                </span>
-              </motion.button>
-            );
-          })}
-        </div>
-        {recording && (
-          <p className="text-accent-ink text-xs font-medium text-center">Recording… tap the mic again to stop</p>
-        )}
-      </div>
-
-      <div className="flex flex-col gap-3 pt-1">
-        <div className="flex items-center justify-between">
-          <h3 className="font-heading text-text-primary text-lg font-semibold">Recent</h3>
-          <Link to="/library" className="text-accent-ink text-sm font-medium hover:underline">
-            View all
-          </Link>
+      <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+        <div className="flex flex-col gap-2">
+          <div className="relative">
+            <input
+              value={link}
+              onChange={(e) => {
+                setLink(e.target.value);
+                setFieldError(null);
+              }}
+              inputMode="url"
+              enterKeyHint="send"
+              aria-label="Link to save"
+              placeholder="Paste a link: reel, YouTube, article"
+              className="w-full h-16 bg-surface border border-line rounded-[14px] pl-4 pr-24 text-text-primary placeholder:text-text-secondary placeholder:text-sm outline-none focus:ring-2 focus:ring-accent"
+            />
+            <button
+              type="button"
+              onClick={link ? () => setLink("") : paste}
+              className="absolute right-2 top-1/2 -translate-y-1/2 h-11 px-3 rounded-full bg-tint text-accent-ink text-sm font-medium flex items-center gap-1.5"
+            >
+              {link ? <X size={16} /> : <ClipboardPaste size={16} />}
+              {link ? "Clear" : "Paste"}
+            </button>
+            {busy && (
+              <svg aria-hidden className="absolute inset-0 w-full h-full pointer-events-none overflow-visible">
+                <motion.rect
+                  width="100%"
+                  height="100%"
+                  rx="14"
+                  fill="none"
+                  stroke="var(--accent)"
+                  strokeWidth="2"
+                  pathLength={100}
+                  strokeDasharray={reducedMotion ? undefined : "25 75"}
+                  animate={reducedMotion ? undefined : { strokeDashoffset: [0, -100] }}
+                  transition={{ duration: 1.4, ease: "linear", repeat: Infinity }}
+                />
+              </svg>
+            )}
+          </div>
+          {fieldError && <p role="alert" className="text-error text-sm">{fieldError}</p>}
         </div>
 
-        {recentItems.length > 0 && (
-          <div className="flex flex-col">
-            {recentItems.map((item, index) => {
-              const Icon = ROW_ICON[item.source_type] ?? FileText;
-              return (
-                <div key={item.id}>
-                  {index > 0 && <div className="h-px bg-line ml-12" />}
-                  <Link to={`/library/${item.id}`} className="flex gap-3 items-center py-3 hover:opacity-80 transition-opacity">
-                    <span className="w-9 h-9 shrink-0 rounded-[10px] bg-tint text-accent-ink flex items-center justify-center">
-                      <Icon size={17} strokeWidth={1.75} />
-                    </span>
-                    <span className="flex-1 min-w-0 flex flex-col gap-0.5">
-                      <span className="text-text-primary text-sm font-medium truncate">
-                        {item.title ?? item.source_url ?? `${ROW_LABEL[item.source_type] ?? item.source_type} item`}
-                      </span>
-                      <span className="text-text-secondary text-xs">
-                        {ROW_LABEL[item.source_type] ?? item.source_type} &middot; {relativeTime(item.created_at)}
-                      </span>
-                    </span>
-                    <span
-                      className={`shrink-0 text-[10px] font-bold uppercase tracking-wide px-2 py-1 rounded-full ${STATUS_BADGE[item.status]}`}
-                    >
-                      {STATUS_LABEL[item.status]}
-                    </span>
-                  </Link>
-                </div>
-              );
-            })}
+        <div className="grid grid-cols-4 gap-2">
+          {tiles.map(({ label, Icon, tap }) => (
+            <motion.button
+              key={label}
+              type="button"
+              whileTap={{ scale: 0.95 }}
+              onClick={tap}
+              disabled={saving}
+              className="glass-card rounded-2xl h-20 flex flex-col items-center justify-center gap-2 disabled:opacity-50"
+            >
+              <Icon size={22} strokeWidth={1.75} className="text-accent-ink" />
+              <span className="text-text-primary text-xs font-medium">{label}</span>
+            </motion.button>
+          ))}
+        </div>
+        <input ref={fileInput} type="file" accept="image/*,.pdf,.doc,.docx,.txt" className="hidden" onChange={pickFile} />
+        <input ref={cameraInput} type="file" accept="image/*" capture="environment" className="hidden" onChange={pickFile} />
+
+        {file && (
+          <div className="glass-card rounded-2xl p-3 flex items-center gap-3">
+            {preview ? (
+              <img src={preview} alt="" className="w-14 h-14 rounded-xl object-cover" />
+            ) : (
+              <span className="w-14 h-14 rounded-xl bg-tint text-accent-ink flex items-center justify-center">
+                <FileText size={22} />
+              </span>
+            )}
+            <span className="flex-1 min-w-0 text-text-primary text-sm font-medium truncate">{file.name}</span>
+            <button type="button" onClick={() => setFile(null)} aria-label="Remove file" className="w-11 h-11 shrink-0 flex items-center justify-center text-text-secondary">
+              <X size={18} />
+            </button>
           </div>
         )}
+
+        <div className="flex flex-col gap-2">
+          <button
+            type="button"
+            onClick={() => setShowTitle((v) => !v)}
+            aria-expanded={showTitle}
+            className="self-start h-11 flex items-center gap-1.5 text-text-secondary text-sm"
+          >
+            Add a title
+            <ChevronDown size={16} className={showTitle ? "rotate-180" : ""} />
+          </button>
+          {showTitle && (
+            <input
+              autoFocus
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              aria-label="Title"
+              placeholder="Title"
+              className="h-[52px] bg-surface border border-line rounded-[14px] px-4 text-text-primary outline-none focus:ring-2 focus:ring-accent"
+            />
+          )}
+        </div>
+
+        <button type="submit" disabled={saving || (!file && !link.trim())} className="btn-accent h-[52px] rounded-full font-medium disabled:opacity-50">
+          {saving ? "Saving..." : "Save"}
+        </button>
+      </form>
+
+      {queue.length > 0 && (
+        <section className="flex flex-col">
+          <h2 className="font-heading text-text-primary text-lg font-semibold">Waiting to send</h2>
+          <ul className="flex flex-col divide-y divide-line">
+            {queue.map((job) => (
+              <li key={job.id} className="flex items-center gap-3">
+                <span className="flex-1 min-w-0 py-3 text-text-primary text-sm truncate">
+                  {job.kind === "link" ? job.url : job.title || job.content}
+                </span>
+                <button
+                  onClick={() => {
+                    if (!userId) return;
+                    const next = readQueue(userId).filter((q) => q.id !== job.id);
+                    writeQueue(userId, next);
+                    setQueue(next);
+                  }}
+                  aria-label="Remove from queue"
+                  className="w-11 h-11 shrink-0 flex items-center justify-center text-text-secondary"
+                >
+                  <X size={18} />
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      <RecentSaves items={items.slice(0, 5)} onRetry={retryItem} />
+
+      <div className="fixed left-0 right-0 bottom-[calc(96px+env(safe-area-inset-bottom))] z-40 px-5 pointer-events-none">
+        <div className="max-w-[560px] mx-auto flex flex-col gap-2">
+          <AnimatePresence>
+            {toast && (
+              <motion.p
+                key={toast.id}
+                initial={{ opacity: 0, y: 12 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0 }}
+                role="status"
+                className="glass-card self-center rounded-full px-5 py-3 text-text-primary text-sm font-medium"
+              >
+                {toast.text}
+              </motion.p>
+            )}
+            {failed ? (
+              <StatusCard
+                key="failed"
+                state="failed"
+                message={failed.message}
+                onRetry={() => void saveFromPage(failed.job)}
+                onDismiss={() => setFailed(null)}
+              />
+            ) : watched?.status === "failed" ? (
+              <StatusCard
+                key="item-failed"
+                state="failed"
+                message={watched.failure_reason ?? undefined}
+                onRetry={() => void retryItem(watched.id)}
+                onDismiss={() => setWatchId(null)}
+              />
+            ) : (
+              busy && <StatusCard key="reading" state="reading" />
+            )}
+          </AnimatePresence>
+        </div>
       </div>
 
       <AnimatePresence>
-        {openModal === "note" && (
-          <Sheet title="Quick Note" centered onClose={() => setOpenModal(null)}>
-            <form onSubmit={handleNoteSubmit} className="flex flex-col gap-4">
-              <input
-                type="text"
-                value={noteTitle}
-                onChange={(e) => setNoteTitle(e.target.value)}
-                placeholder="Title (optional)"
-                className="bg-bg border border-line rounded-lg px-4 py-3 text-text-primary outline-none focus:ring-2 focus:ring-accent"
-              />
-              <textarea
-                autoFocus
-                value={noteContent}
-                onChange={(e) => setNoteContent(e.target.value)}
-                placeholder="Write it down before it's gone..."
-                rows={8}
-                className="bg-bg border border-line rounded-lg px-4 py-3 text-text-primary outline-none focus:ring-2 focus:ring-accent resize-none"
-              />
-              <motion.button
-                whileTap={{ scale: 0.97 }}
-                type="submit"
-                disabled={submitting || !noteContent.trim()}
-                className="btn-accent font-medium h-12 rounded-full disabled:opacity-50"
-              >
-                {submitting ? "Saving..." : "Save note"}
-              </motion.button>
-            </form>
-          </Sheet>
+        {open === "note" && (
+          <NoteEditor
+            title={note.title}
+            content={note.content}
+            onTitle={(value) => setNote((n) => ({ ...n, title: value }))}
+            onContent={(value) => setNote((n) => ({ ...n, content: value }))}
+            onSave={() => {
+              if (note.content.trim()) void saveFromSheet({ kind: "note", content: note.content, title: note.title.trim() });
+            }}
+            onClose={() => setOpen(null)}
+            saving={saving}
+            error={sheetError}
+          />
         )}
-
-        {openModal === "link" && (
-          <Sheet title="Paste Link" centered onClose={() => setOpenModal(null)}>
-            <form onSubmit={handleLinkSubmit} className="flex flex-col gap-4">
-              <input
-                autoFocus
-                type="url"
-                required
-                value={linkUrl}
-                onChange={(e) => setLinkUrl(e.target.value)}
-                placeholder="https://..."
-                className="bg-bg border border-line rounded-lg px-4 py-3 text-text-primary outline-none focus:ring-2 focus:ring-accent"
-              />
-              {linkUrl.trim() && (
-                <div className="flex items-center gap-2 text-text-secondary text-sm">
-                  <Link2 size={15} className="text-accent-ink" />
-                  {detectLinkKind(linkUrl.trim())}
-                </div>
-              )}
-              <motion.button
-                whileTap={{ scale: 0.97 }}
-                type="submit"
-                disabled={submitting || !linkUrl.trim()}
-                className="btn-accent font-medium h-12 rounded-full disabled:opacity-50"
-              >
-                {submitting ? "Saving..." : "Save link"}
-              </motion.button>
-            </form>
-          </Sheet>
+        {open === "voice" && (
+          <VoiceSheet
+            onClose={() => setOpen(null)}
+            onSave={(blob, name) => void saveFromSheet({ kind: "voice", blob, name, title: title.trim() })}
+            saving={saving}
+            error={sheetError}
+          />
         )}
       </AnimatePresence>
     </div>
