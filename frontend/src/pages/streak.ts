@@ -22,3 +22,33 @@ export function computeStreak(items: { created_at: string }[]): number {
   }
   return streak;
 }
+
+export interface StreakDay {
+  letter: string;
+  saved: boolean;
+  isToday: boolean;
+}
+
+/** The last 7 calendar days, oldest first, ending today. */
+export function lastSevenDays(items: { created_at: string }[]): StreakDay[] {
+  const days = new Set(items.map((i) => dayKey(new Date(i.created_at))));
+  return Array.from({ length: 7 }, (_, i) => {
+    const day = new Date();
+    day.setDate(day.getDate() - (6 - i));
+    return {
+      letter: "SMTWTFS"[day.getDay()],
+      saved: days.has(dayKey(day)),
+      isToday: i === 6,
+    };
+  });
+}
+
+const seenKey = (userId: string) => `pepper_streak_seen:${userId}`;
+
+export function streakSeenToday(userId: string): boolean {
+  return localStorage.getItem(seenKey(userId)) === dayKey(new Date());
+}
+
+export function markStreakSeen(userId: string): void {
+  localStorage.setItem(seenKey(userId), dayKey(new Date()));
+}
