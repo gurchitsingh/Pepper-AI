@@ -1,9 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import Cropper, { type Area } from "react-easy-crop";
-import { User, LogOut, Mail, Lock, KeyRound, Download, Check, Camera, Pencil, ChevronRight, Clock } from "lucide-react";
-import { Mark } from "../components/Mark";
+import { User, LogOut, Lock, KeyRound, Download, Check, Camera, ChevronRight, ArrowLeft, Plug, Palette, Gauge, Shield, Database, LifeBuoy } from "lucide-react";
 import { useAuth } from "../auth/AuthContext";
 import { useTheme } from "../theme/ThemeContext";
 import { THEMES } from "../theme/themes";
@@ -14,17 +13,65 @@ import { getCroppedImageBlob } from "../lib/cropImage";
 import type { BillingStatus } from "../api/types";
 
 const SHADOW_CARD = { boxShadow: "var(--shadow-card)" };
-const EYEBROW = "text-accent-ink text-[11px] font-semibold uppercase tracking-widest";
 const FIELD_LABEL = "text-[11px] font-semibold uppercase tracking-widest text-text-secondary";
 const FIELD_INPUT =
   "bg-transparent border border-line rounded-lg px-4 py-3 text-text-primary outline-none focus:ring-2 focus:ring-accent focus:border-accent transition-colors";
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+// Sub-pages live in the ?view= param, so each one has its own URL and Back works.
+const VIEWS = {
+  appearance: "Appearance",
+  usage: "Plan and usage",
+  security: "Security",
+  data: "Data",
+  help: "Help and feedback",
+} as const;
+
+type View = keyof typeof VIEWS;
+
+const ROWS = [
+  { view: "connectors", label: "Connectors", icon: Plug },
+  { view: "appearance", label: "Appearance", icon: Palette },
+  { view: "usage", label: "Plan and usage", icon: Gauge },
+  { view: "security", label: "Security", icon: Shield },
+  { view: "data", label: "Data", icon: Database },
+  { view: "help", label: "Help and feedback", icon: LifeBuoy },
+] as const;
+
+const FAQS = [
+  ["How do I save something?", "Tap Save, then paste a link, write a note, record your voice or add a file."],
+  ["Why is an item still processing?", "Videos and long documents take longer. You can leave the app while Pepper reads them."],
+  ["Where do chat answers come from?", "From your saves first. If they don't cover it, Pepper searches the web and says so."],
+];
+
+async function buildChatExport(): Promise<string | null> {
+  const sessions = await api.listChatSessions();
+  if (sessions.length === 0) return null;
+  const parts = ["# Pepper chats"];
+  for (const session of sessions) {
+    const { messages } = await api.getChatSession(session.id);
+    parts.push(`## ${session.title || "Untitled chat"}`);
+    for (const m of messages) {
+      parts.push(`**${m.role === "user" ? "You" : "Pepper"}:** ${m.content}`);
+      const links = [
+        ...(m.sources ?? []).map((source) => `- ${source.title || source.source_type}`),
+        ...(m.web_sources ?? []).map((source) => `- ${source.title || source.url}: ${source.url}`),
+      ];
+      if (links.length > 0) parts.push(["Sources:", ...new Set(links)].join("\n"));
+    }
+  }
+  return parts.join("\n\n");
+}
+
 export function Settings() {
   const { themeId, setThemeId } = useTheme();
   const { user, avatarUrl, logout, refreshUser, setAvatar } = useAuth();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const viewParam = searchParams.get("view");
+  const view = viewParam && viewParam in VIEWS ? (viewParam as View) : null;
+  const [exporting, setExporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmingLogout, setConfirmingLogout] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -49,6 +96,7 @@ export function Settings() {
   const [editingProfile, setEditingProfile] = useState(false);
   const [nameDraft, setNameDraft] = useState("");
   const [emailDraft, setEmailDraft] = useState("");
+  const [usernameDraft, setUsernameDraft] = useState("");
   const [profileError, setProfileError] = useState<string | null>(null);
   const [savingProfile, setSavingProfile] = useState(false);
 
@@ -60,6 +108,33 @@ export function Settings() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  useEffect(() => {
+    window.scrollTo(0, 0);
+    setNotice(null);
+  }, [view]);
+
+  async function handleExport() {
+    setExporting(true);
+    try {
+      const text = await buildChatExport();
+      if (!text) {
+        showNotice("No chats to export yet.");
+        return;
+      }
+      const href = URL.createObjectURL(new Blob([text], { type: "text/markdown" }));
+      const link = document.createElement("a");
+      link.href = href;
+      link.download = "pepper-chats.md";
+      link.click();
+      URL.revokeObjectURL(href);
+      showNotice("Chat export downloaded.");
+    } catch (err) {
+      showNotice(err instanceof ApiError ? err.message : "Couldn't export your chat.");
+    } finally {
+      setExporting(false);
+    }
+  }
+
   function showNotice(message: string) {
     setNotice(message);
     setTimeout(() => setNotice(null), 3000);
@@ -69,6 +144,7 @@ export function Settings() {
     if (!user) return;
     setNameDraft(user.name ?? "");
     setEmailDraft(user.email);
+    setUsernameDraft(user.username);
     setProfileError(null);
     setEditingProfile(true);
   }
@@ -86,7 +162,9 @@ export function Settings() {
     const trimmedName = nameDraft.trim();
     const trimmedEmail = emailDraft.trim();
 
-    if (!trimmedName) {
+    const trimmedUsername = usernameDraft.trim();
+
+    if (!trimmedName && user.name) {
       setProfileError("Name cannot be blank");
       return;
     }
@@ -95,7 +173,13 @@ export function Settings() {
       return;
     }
 
-    const payload: { name?: string; email?: string } = {};
+    if (!trimmedUsername) {
+      setProfileError("Username cannot be blank");
+      return;
+    }
+
+    const payload: { name?: string; email?: string; username?: string } = {};
+    if (trimmedUsername !== user.username) payload.username = trimmedUsername;
     if (trimmedName !== (user.name ?? "")) payload.name = trimmedName;
     if (trimmedEmail !== user.email) payload.email = trimmedEmail;
 
@@ -189,13 +273,46 @@ export function Settings() {
     }
   }
 
-  return (
-    <div className="max-w-lg mx-auto px-6 flex flex-col gap-10">
-      <h2 className="font-heading text-text-primary text-2xl font-bold -mt-2">Settings</h2>
+  const usageShare =
+    billing && billing.limit_seconds ? Math.min(100, (billing.total_seconds / billing.limit_seconds) * 100) : null;
+  const usageText =
+    billing && billing.limit_seconds !== null
+      ? `${Math.round(billing.total_seconds / 60)} / ${Math.round(billing.limit_seconds / 60)} min used`
+      : "No monthly limit";
+  const usageBar = usageShare !== null && (
+    <span className="block h-1.5 w-full rounded-full bg-text-secondary/15 overflow-hidden">
+      <span
+        className={`block h-full rounded-full ${billing?.over_limit ? "bg-error" : "bg-accent"}`}
+        style={{ width: `${usageShare}%` }}
+      />
+    </span>
+  );
 
-      <div className="flex flex-col items-center text-center gap-1">
-        <div className="relative mb-2">
-          <span className="w-20 h-20 rounded-full bg-surface border border-line flex items-center justify-center text-text-secondary overflow-hidden">
+  return (
+    <div className="max-w-lg mx-auto px-5 flex flex-col gap-8">
+      <div className="flex items-center gap-2 -mt-2">
+        {view && (
+          <Link
+            to="/settings"
+            aria-label="Back to Settings"
+            className="w-11 h-11 -ml-3 flex items-center justify-center text-text-secondary"
+          >
+            <ArrowLeft size={20} />
+          </Link>
+        )}
+        <h2 className="font-heading text-text-primary text-2xl font-bold">{view ? VIEWS[view] : "Settings"}</h2>
+      </div>
+
+      {!view && (
+        <>
+          {error && <p className="text-error text-sm">{error}</p>}
+          {!user && !error && <p className="text-text-secondary text-sm">Loading...</p>}
+
+          {user && (
+            <section className="flex flex-col gap-4 rounded-2xl border border-line bg-surface p-4" style={SHADOW_CARD}>
+              <div className="flex items-center gap-4">
+        <div className="relative shrink-0">
+          <span className="w-20 h-20 rounded-full bg-bg border border-line flex items-center justify-center text-text-secondary overflow-hidden">
             {avatarUrl ? <img src={avatarUrl} alt="" className="w-full h-full object-cover" /> : <User size={32} />}
           </span>
           <button
@@ -214,78 +331,19 @@ export function Settings() {
             onChange={handleFileChange}
           />
         </div>
-        {user && (
-          <>
-            <span className="text-text-primary font-heading text-lg font-semibold">{user.name || user.email}</span>
-            <span className="text-text-secondary text-sm capitalize">{user.plan} plan</span>
-          </>
-        )}
-      </div>
-
-      <section className="flex flex-col gap-3">
-        <h3 className={EYEBROW}>Interface</h3>
-        <div className="grid grid-cols-2 gap-3">
-          {THEMES.map((t) => {
-            const selected = themeId === t.id;
-            return (
-              <motion.button
-                key={t.id}
-                whileTap={{ scale: 0.96 }}
-                onClick={() => setThemeId(t.id)}
-                className={`flex flex-col items-center gap-2 p-4 rounded-xl border transition-colors ${
-                  selected ? "border-accent bg-tint" : "border-line bg-surface"
-                }`}
-              >
-                <span
-                  className="w-11 h-11 rounded-full flex items-center justify-center"
-                  style={{ background: t.colors.accent }}
-                >
-                  {selected && <Check size={18} color={t.colors.accentContrast} strokeWidth={3} />}
-                </span>
-                <span className={`text-sm ${selected ? "text-accent" : "text-text-secondary"}`}>{t.name}</span>
-              </motion.button>
-            );
-          })}
-        </div>
-      </section>
-
-      <section className="flex flex-col gap-3">
-        <div className="flex items-center justify-between">
-          <h3 className={EYEBROW}>Account Management</h3>
-          {user && !editingProfile && (
-            <button
-              onClick={startEditingProfile}
-              className="flex items-center gap-1 text-accent text-xs font-semibold uppercase tracking-widest"
-            >
-              <Pencil size={12} />
-              Edit
-            </button>
-          )}
-        </div>
-        {error && <p className="text-error text-sm">{error}</p>}
-        {!user && !error && <p className="text-text-secondary text-sm">Loading...</p>}
-
-        {user && !editingProfile && (
-          <div className="flex flex-col rounded-xl border border-line bg-surface overflow-hidden" style={SHADOW_CARD}>
-            <div className="flex items-center gap-3 px-4 py-3 border-b border-line">
-              <User size={18} className="text-text-secondary shrink-0" />
-              <div className="min-w-0">
-                <p className="text-text-secondary text-xs">Name</p>
-                <p className="text-text-primary text-sm truncate">{user.name || "Not set"}</p>
+                <div className="min-w-0 flex-grow">
+                  <p className="text-text-primary font-heading text-lg font-semibold truncate">{user.name || user.username}</p>
+                  <p className="text-text-secondary text-sm truncate">@{user.username}</p>
+                  <p className="text-text-secondary text-sm truncate">{user.email}</p>
+                </div>
+                {!editingProfile && (
+                  <button onClick={startEditingProfile} className="h-11 px-2 text-accent-ink text-sm font-semibold">
+                    Edit
+                  </button>
+                )}
               </div>
-            </div>
-            <div className="flex items-center gap-3 px-4 py-3">
-              <Mail size={18} className="text-text-secondary shrink-0" />
-              <div className="min-w-0">
-                <p className="text-text-secondary text-xs">Email address</p>
-                <p className="text-text-primary text-sm truncate">{user.email}</p>
-              </div>
-            </div>
-          </div>
-        )}
-
         {user && editingProfile && (
-          <form onSubmit={handleSaveProfile} className="flex flex-col gap-3 bg-surface border border-line rounded-xl p-4">
+          <form onSubmit={handleSaveProfile} className="flex flex-col gap-3 border-t border-line pt-4">
             {profileError && <p className="text-error text-sm">{profileError}</p>}
 
             <div className="flex flex-col gap-1.5">
@@ -297,6 +355,20 @@ export function Settings() {
                 type="text"
                 value={nameDraft}
                 onChange={(e) => setNameDraft(e.target.value)}
+                className={FIELD_INPUT}
+              />
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="settings-username" className={FIELD_LABEL}>
+                Username
+              </label>
+              <input
+                id="settings-username"
+                type="text"
+                autoCapitalize="none"
+                value={usernameDraft}
+                onChange={(e) => setUsernameDraft(e.target.value)}
                 className={FIELD_INPUT}
               />
             </div>
@@ -333,66 +405,114 @@ export function Settings() {
             </div>
           </form>
         )}
-      </section>
+            </section>
+          )}
 
-      {billing && billing.limit_seconds !== null && (
-        <section className="flex flex-col gap-3">
-          <h3 className={EYEBROW}>Usage</h3>
-          <div className="flex flex-col gap-2 rounded-xl border border-text-secondary/15 bg-surface px-4 py-3.5">
-            <div className="flex items-center gap-3">
-              <Clock size={18} className="text-text-secondary shrink-0" />
-              <div className="min-w-0 flex-grow">
-                <p className="text-text-primary text-sm">
-                  {Math.round(billing.total_seconds / 60)} / {Math.round(billing.limit_seconds / 60)} min used
-                </p>
-                <p className="text-text-secondary text-xs">Monthly limit</p>
-              </div>
-            </div>
-            <div className="h-1.5 w-full rounded-full bg-text-secondary/15 overflow-hidden">
-              <div
-                className={`h-full rounded-full ${billing.over_limit ? "bg-error" : "bg-accent"}`}
-                style={{ width: `${Math.min(100, (billing.total_seconds / billing.limit_seconds) * 100)}%` }}
-              />
-            </div>
-            {billing.over_limit && (
-              <p className="text-error text-xs">
-                You've reached the free plan limit. Upgrade to keep saving new content.
-              </p>
-            )}
-          </div>
+          <nav className="flex flex-col rounded-2xl border border-line bg-surface overflow-hidden" style={SHADOW_CARD}>
+            {ROWS.map(({ view: target, label, icon: Icon }) => (
+              <Link
+                key={target}
+                to={target === "connectors" ? "/connectors" : `/settings?view=${target}`}
+                className="flex items-center gap-3 px-4 py-3.5 min-h-13 border-b border-line last:border-b-0 hover:bg-bg/40 transition-colors"
+              >
+                <Icon size={18} className="text-text-secondary shrink-0" />
+                <span className="flex flex-col gap-1.5 flex-grow min-w-0">
+                  <span className="text-text-primary text-sm">{label}</span>
+                  {target === "usage" && billing && (
+                    <>
+                      <span className="text-text-secondary text-xs">{usageText}</span>
+                      {usageBar}
+                    </>
+                  )}
+                </span>
+                <ChevronRight size={18} className="text-text-secondary shrink-0" />
+              </Link>
+            ))}
+          </nav>
+        </>
+      )}
+
+      {view === "appearance" && (
+        <div className="grid grid-cols-2 gap-3">
+          {THEMES.map((t) => {
+            const selected = themeId === t.id;
+            return (
+              <motion.button
+                key={t.id}
+                whileTap={{ scale: 0.96 }}
+                onClick={() => setThemeId(t.id)}
+                className={`flex flex-col items-center gap-2 p-4 rounded-xl border transition-colors ${
+                  selected ? "border-accent bg-tint" : "border-line bg-surface"
+                }`}
+              >
+                <span
+                  className="w-11 h-11 rounded-full flex items-center justify-center"
+                  style={{ background: t.colors.accent }}
+                >
+                  {selected && <Check size={18} color={t.colors.accentContrast} strokeWidth={3} />}
+                </span>
+                <span className={`text-sm ${selected ? "text-accent" : "text-text-secondary"}`}>{t.name}</span>
+              </motion.button>
+            );
+          })}
+        </div>
+      )}
+
+      {view === "usage" && (
+        <section className="flex flex-col gap-3 rounded-2xl border border-line bg-surface p-4" style={SHADOW_CARD}>
+          {user && <p className="text-text-primary font-heading text-lg font-semibold capitalize">{user.plan} plan</p>}
+          <p className="text-text-secondary text-sm">{billing ? usageText : "Usage isn't available right now."}</p>
+          {usageBar}
+          {billing?.over_limit && (
+            <p className="text-error text-xs">You've reached the free plan limit. Upgrade to keep saving new content.</p>
+          )}
         </section>
       )}
 
-      <section className="flex flex-col gap-3">
-        <h3 className={EYEBROW}>Security</h3>
-        <div className="flex flex-col rounded-xl border border-line bg-surface overflow-hidden">
-          <div className="flex items-center gap-3 px-4 py-3.5 border-b border-line">
-            <Lock size={18} className="text-text-secondary shrink-0" />
-            <span className="text-text-primary text-sm flex-grow">Two-factor authentication</span>
-            <span className="text-text-secondary text-[11px] font-semibold uppercase tracking-wide">Disabled</span>
-          </div>
+      {view === "security" && (
+        <div className="flex flex-col rounded-2xl border border-line bg-surface overflow-hidden" style={SHADOW_CARD}>
           <button
             onClick={openChangePassword}
-            className="flex items-center gap-3 px-4 py-3.5 text-left hover:bg-bg/40 transition-colors"
+            className="flex items-center gap-3 px-4 py-3.5 min-h-13 border-b border-line text-left hover:bg-bg/40 transition-colors"
           >
             <KeyRound size={18} className="text-text-secondary shrink-0" />
             <span className="text-text-primary text-sm flex-grow">Change password</span>
             <ChevronRight size={18} className="text-text-secondary shrink-0" />
           </button>
+          <div className="flex items-center gap-3 px-4 py-3.5 min-h-13">
+            <Lock size={18} className="text-text-secondary shrink-0" />
+            <span className="text-text-primary text-sm flex-grow">Two-factor authentication</span>
+            <span className="text-text-secondary text-xs">Coming soon</span>
+          </div>
         </div>
-      </section>
+      )}
 
-      <section className="flex flex-col gap-3">
-        <h3 className={EYEBROW}>Data</h3>
+      {view === "data" && (
         <button
-          onClick={() => showNotice("Chat export isn't available yet.")}
-          className="flex items-center gap-3 bg-surface border border-line rounded-xl px-4 py-3.5 text-left hover:bg-bg/40 transition-colors"
+          onClick={handleExport}
+          disabled={exporting}
+          className="flex items-center gap-3 min-h-13 bg-surface border border-line rounded-2xl px-4 py-3.5 text-left hover:bg-bg/40 transition-colors disabled:opacity-50"
         >
           <Download size={18} className="text-text-secondary shrink-0" />
-          <span className="text-text-primary text-sm flex-grow">Export your chat</span>
-          <span className="text-text-secondary text-xs">Coming soon</span>
+          <span className="text-text-primary text-sm flex-grow">{exporting ? "Exporting..." : "Export your chat"}</span>
+          <span className="text-text-secondary text-xs">Markdown</span>
         </button>
-      </section>
+      )}
+
+      {view === "help" && (
+        <div className="flex flex-col rounded-2xl border border-line bg-surface overflow-hidden" style={SHADOW_CARD}>
+          {FAQS.map(([question, answer]) => (
+            <details key={question} className="border-b border-line px-4 py-3.5">
+              <summary className="cursor-pointer text-text-primary text-sm">{question}</summary>
+              <p className="text-text-secondary text-sm mt-2">{answer}</p>
+            </details>
+          ))}
+          <div className="flex justify-between px-4 py-3.5 text-sm">
+            <span className="text-text-primary">Send feedback</span>
+            <span className="text-text-secondary">Coming soon</span>
+          </div>
+        </div>
+      )}
 
       <AnimatePresence>
         {notice && (
@@ -407,18 +527,16 @@ export function Settings() {
         )}
       </AnimatePresence>
 
-      <motion.button
-        whileTap={{ scale: 0.97 }}
-        onClick={() => setConfirmingLogout(true)}
-        className="flex items-center justify-center gap-2 h-12 rounded-full border border-error/40 text-error font-medium"
-      >
-        <LogOut size={18} />
-        Sign out of Pepper AI
-      </motion.button>
-
-      <div className="flex flex-col items-center gap-2 -mt-2">
-        <Mark size={28} />
-      </div>
+      {!view && (
+        <motion.button
+          whileTap={{ scale: 0.97 }}
+          onClick={() => setConfirmingLogout(true)}
+          className="flex items-center justify-center gap-2 h-13 rounded-full border border-error/40 text-error font-medium"
+        >
+          <LogOut size={18} />
+          Sign out
+        </motion.button>
+      )}
 
       <AnimatePresence>
         {confirmingLogout && (
