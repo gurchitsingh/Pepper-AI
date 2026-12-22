@@ -1,3 +1,4 @@
+import { useLayoutEffect } from "react";
 import { Link, Outlet, useLocation } from "react-router-dom";
 import { motion } from "framer-motion";
 import { User } from "lucide-react";
@@ -10,6 +11,10 @@ export function AppLayout() {
   const location = useLocation();
   const { user, avatarUrl } = useAuth();
   const initial = (user?.name || user?.email || "?").charAt(0).toUpperCase();
+
+  useLayoutEffect(() => {
+    window.scrollTo(0, 0);
+  }, [location.pathname]);
 
   return (
     <div className="min-h-dvh flex flex-col bg-bg">

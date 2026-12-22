@@ -1,18 +1,20 @@
 import { NavLink } from "react-router-dom";
-import { motion } from "framer-motion";
-import { Home, MessageCircle, TrendingUp, Settings, Plus } from "lucide-react";
+import { motion, useReducedMotion } from "framer-motion";
+import { Home, Library, MessageCircle, Settings, Plus } from "lucide-react";
 
 const NAV_ITEMS = [
   { to: "/", label: "Home", Icon: Home, end: true },
-  { to: "/chat", label: "Chat", Icon: MessageCircle, end: false },
+  { to: "/library", label: "Library", Icon: Library, end: false },
 ];
 
 const NAV_ITEMS_RIGHT = [
-  { to: "/insights", label: "Insights", Icon: TrendingUp, end: false },
+  { to: "/chat", label: "Chat", Icon: MessageCircle, end: false },
   { to: "/settings", label: "Settings", Icon: Settings, end: false },
 ];
 
 function NavItem({ to, label, Icon, end }: { to: string; label: string; Icon: typeof Home; end: boolean }) {
+  const reduceMotion = useReducedMotion();
+
   return (
     <NavLink key={to} to={to} end={end} className="flex-1 min-w-0 flex flex-col items-center gap-1 pt-2" aria-label={label}>
       {({ isActive }) => (
@@ -22,7 +24,14 @@ function NavItem({ to, label, Icon, end }: { to: string; label: string; Icon: ty
             isActive ? "text-accent-ink" : "text-text-secondary"
           }`}
         >
-          <Icon size={24} strokeWidth={isActive ? 2.25 : 1.75} />
+          {/* Hops when this tab becomes selected. */}
+          <motion.span
+            initial={false}
+            animate={{ y: isActive && !reduceMotion ? [0, -6, 0] : 0 }}
+            transition={{ duration: 0.3, ease: "easeOut" }}
+          >
+            <Icon size={24} strokeWidth={isActive ? 2.25 : 1.75} />
+          </motion.span>
           <span className="text-xs font-medium">{label}</span>
         </motion.span>
       )}
@@ -38,10 +47,10 @@ export function BottomNav() {
           <NavItem key={item.to} {...item} />
         ))}
         <div className="flex-1 min-w-0 flex justify-center">
-          <NavLink to="/save" aria-label="Add">
+          <NavLink to="/save" aria-label="Save" className="-mt-6">
             <motion.span
               whileTap={{ scale: 0.92 }}
-              className="w-14 h-14 rounded-full bg-accent text-accent-contrast flex items-center justify-center"
+              className="w-14 h-14 rounded-full bg-accent text-accent-contrast shadow-[var(--shadow-button)] flex items-center justify-center"
             >
               <Plus size={26} strokeWidth={1.75} />
             </motion.span>
