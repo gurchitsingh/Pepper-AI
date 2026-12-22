@@ -1,7 +1,9 @@
 import logging
+import time
 import uuid
 
 import numpy as np
+from rq.timeouts import JobTimeoutException
 
 from app.database import SessionLocal
 from app.embeddings import EmbeddingError, embed_texts
@@ -9,10 +11,14 @@ from app.folders import enqueue_recompute_folders
 from app.ingestion import article, document, media, youtube
 from app.ingestion.chunking import chunk_segments, chunk_text
 from app.ingestion.common import IngestionError
+from app.ingestion.failures import GENERIC_FAILURE, TIMEOUT_FAILURE, mark_failed
 from app.models.models import Chunk, SavedItem, Transcript, TranscriptSegment
 from app.titles import fallback_title, generate_title
 
 logger = logging.getLogger(__name__)
+
+ATTEMPTS = 2
+RETRY_DELAY_S = 3
 
 def _process_reel(item):
     """Instagram/TikTok/Facebook items arrive two ways: pasted as a link
@@ -85,12 +91,37 @@ def store_chunks(db, item: SavedItem, raw_text: str, segments, content_type: str
 def process_saved_item(saved_item_id: str) -> None:
     """RQ job: extracts content for a saved_item and updates its status.
     pending -> processing -> ready (transcript stored) or failed (failure_reason set).
+
+    A failed attempt is retried once. Each attempt commits everything or nothing,
+    so a failure leaves no partial transcript or chunks behind.
     """
+    for attempt in range(1, ATTEMPTS + 1):
+        try:
+            _ingest(saved_item_id)
+            return
+        except JobTimeoutException:
+            # the job's alarm has already fired, so a retry would run unbounded
+            logger.exception("Ingestion of saved_item %s timed out", saved_item_id)
+            mark_failed(saved_item_id, TIMEOUT_FAILURE)
+            return
+        except Exception as e:
+            logger.exception("Ingestion attempt %s/%s failed for saved_item %s", attempt, ATTEMPTS, saved_item_id)
+            if attempt == ATTEMPTS:
+                # IngestionError text is written for users; anything else is internal
+                mark_failed(saved_item_id, str(e) if isinstance(e, IngestionError) else GENERIC_FAILURE)
+                return
+            time.sleep(RETRY_DELAY_S)
+
+
+def _ingest(saved_item_id: str) -> None:
     db = SessionLocal()
     try:
         item = db.get(SavedItem, uuid.UUID(saved_item_id))
         if item is None:
             logger.warning("process_saved_item: saved_item %s no longer exists", saved_item_id)
+            return
+        if item.status == "ready":
+            # a retried enqueue can deliver the same job twice
             return
 
         item.status = "processing"
@@ -98,24 +129,13 @@ def process_saved_item(saved_item_id: str) -> None:
 
         handler = HANDLERS.get(item.source_type)
         if handler is None:
+            logger.error("Unsupported source_type %s for saved_item %s", item.source_type, saved_item_id)
             item.status = "failed"
-            item.failure_reason = f"Unsupported source_type: {item.source_type}"
+            item.failure_reason = "This type of item can't be saved yet."
             db.commit()
             return
 
-        try:
-            result = handler(item)
-        except IngestionError as e:
-            item.status = "failed"
-            item.failure_reason = str(e)[:1000]
-            db.commit()
-            return
-        except Exception as e:
-            logger.exception("Unexpected error processing saved_item %s", saved_item_id)
-            item.status = "failed"
-            item.failure_reason = f"Unexpected error: {e}"[:1000]
-            db.commit()
-            return
+        result = handler(item)
 
         transcript_id = uuid.uuid4()
         db.add(Transcript(id=transcript_id, saved_item_id=item.id, raw_text=result.raw_text, language=result.language))

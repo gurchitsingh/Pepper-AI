@@ -1,3 +1,4 @@
+import logging
 import os
 import shutil
 
@@ -12,6 +13,10 @@ from app.ingestion.common import IngestResult, IngestionError
 from app.ingestion.transliteration import transliterate_devanagari
 
 pillow_heif.register_heif_opener()
+
+logger = logging.getLogger(__name__)
+
+OCR_UNAVAILABLE = "We can't read text from images or scans right now."
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".heic"}
 SUPPORTED_EXTENSIONS = {".md", ".txt", ".pdf", ".docx"} | IMAGE_EXTENSIONS
@@ -68,14 +73,17 @@ def _ensure_tesseract(lang: str = "eng") -> None:
                 pytesseract.pytesseract.tesseract_cmd = candidate
                 break
         else:
-            raise IngestionError(TESSERACT_INSTALL_HINT)
+            logger.error(TESSERACT_INSTALL_HINT)
+            raise IngestionError(OCR_UNAVAILABLE)
 
     tessdata_dir = _tessdata_dir()
     for code in lang.split("+"):
         if tessdata_dir and not os.path.exists(os.path.join(tessdata_dir, f"{code}.traineddata")):
             if code == "hin":
-                raise IngestionError(HINDI_LANGPACK_INSTALL_HINT)
-            raise IngestionError(f"Tesseract language pack '{code}' not found in {tessdata_dir}.")
+                logger.error(HINDI_LANGPACK_INSTALL_HINT)
+            else:
+                logger.error("Tesseract language pack '%s' not found in %s", code, tessdata_dir)
+            raise IngestionError(OCR_UNAVAILABLE)
 
 
 def _extract_text_file(path: str) -> str:
@@ -88,7 +96,7 @@ def _extract_pdf(path: str) -> str:
         reader = PdfReader(path)
         pages = [page.extract_text() or "" for page in reader.pages]
     except Exception as e:
-        raise IngestionError(f"This PDF is corrupt or unreadable: {e}") from e
+        raise IngestionError("This PDF is damaged or unreadable.") from e
     return "\n".join(pages)
 
 
@@ -103,7 +111,7 @@ def _ocr_pdf(path: str, lang: str = "eng+hin") -> str:
     try:
         pdf = pdfium.PdfDocument(path)
     except Exception as e:
-        raise IngestionError(f"This PDF is corrupt or unreadable: {e}") from e
+        raise IngestionError("This PDF is damaged or unreadable.") from e
     try:
         for page in pdf:
             image = page.render(scale=300 / 72).to_pil()
@@ -119,7 +127,7 @@ def _extract_docx(path: str) -> str:
         doc = DocxDocument(path)
         paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
     except Exception as e:
-        raise IngestionError(f"This DOCX file is corrupt or unreadable: {e}") from e
+        raise IngestionError("This DOCX file is damaged or unreadable.") from e
     return "\n".join(paragraphs)
 
 
@@ -133,7 +141,7 @@ def _ocr_image(path: str, lang: str = "eng+hin") -> str:
         image = Image.open(path)
         image.load()
     except Exception as e:
-        raise IngestionError(f"This image is corrupt or unreadable: {e}") from e
+        raise IngestionError("This image is damaged or unreadable.") from e
     # pytesseract only recognizes a handful of image.format values (PNG/JPEG/etc) and
     # rejects anything else outright -- clearing it makes it fall back to PNG, which
     # works for any decoded image regardless of source format (e.g. HEIC).
@@ -143,7 +151,8 @@ def _ocr_image(path: str, lang: str = "eng+hin") -> str:
 
 def process_uploaded_document(file_path: str) -> IngestResult:
     if not os.path.exists(file_path):
-        raise IngestionError(f"Uploaded file not found on disk: {file_path}")
+        logger.error("Uploaded file not found on disk: %s", file_path)
+        raise IngestionError("The uploaded file is no longer available. Please upload it again.")
 
     ext = os.path.splitext(file_path)[1].lower()
     ocr_attempted = False
@@ -161,7 +170,7 @@ def process_uploaded_document(file_path: str) -> IngestResult:
         text = _ocr_image(file_path)
     else:
         raise IngestionError(
-            f"Unsupported document file type: {ext or '(no extension)'}. Supported: {sorted(SUPPORTED_EXTENSIONS)}"
+            f"That file type isn't supported. Try one of: {', '.join(sorted(SUPPORTED_EXTENSIONS))}."
         )
 
     text = text.strip()

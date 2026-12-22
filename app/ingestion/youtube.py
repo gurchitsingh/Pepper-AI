@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 import tempfile
@@ -9,6 +10,8 @@ from youtube_transcript_api._errors import CouldNotRetrieveTranscript
 
 from app.ingestion.common import IngestResult, IngestionError, Segment
 from app.ingestion.media import extract_audio, transcribe_audio
+
+logger = logging.getLogger(__name__)
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 
@@ -26,7 +29,7 @@ def extract_video_id(url: str) -> str:
         candidate = parse_qs(parsed.query).get("v", [""])[0]
 
     if not VIDEO_ID_RE.match(candidate):
-        raise IngestionError(f"Could not parse a YouTube video ID out of this URL: {url}")
+        raise IngestionError("That doesn't look like a YouTube video link.")
     return candidate
 
 
@@ -86,7 +89,8 @@ def _fetch_via_whisper(url: str) -> IngestResult:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 ydl.download([url])
         except yt_dlp.utils.DownloadError as e:
-            raise IngestionError(f"Could not download audio for Whisper fallback: {e}")
+            logger.error("yt-dlp failed for %s: %s", url, e)
+            raise IngestionError("We couldn't get the words from this video. It may be private or unavailable.")
 
         downloaded_path = None
         for name in os.listdir(tmp_dir):
@@ -94,7 +98,7 @@ def _fetch_via_whisper(url: str) -> IngestResult:
                 downloaded_path = os.path.join(tmp_dir, name)
                 break
         if not downloaded_path or not os.path.exists(downloaded_path):
-            raise IngestionError("Whisper fallback: expected audio file was not produced")
+            raise IngestionError("We couldn't get the words from this video. It may be private or unavailable.")
 
         wav_path = extract_audio(downloaded_path)
         try:

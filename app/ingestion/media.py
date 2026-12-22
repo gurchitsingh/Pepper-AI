@@ -57,7 +57,7 @@ def _transcribe_with_groq(audio_path: str) -> IngestResult:
 
     text = " ".join(s.text for s in segments).strip()
     if not text:
-        raise IngestionError("Whisper produced no speech content from this audio")
+        raise IngestionError("We couldn't hear any speech in this one.")
     return IngestResult(raw_text=text, language=response.language, segments=segments)
 
 
@@ -73,7 +73,7 @@ def _transcribe_with_faster_whisper(audio_path: str) -> IngestResult:
 
     text = " ".join(s.text for s in segments).strip()
     if not text:
-        raise IngestionError("Whisper produced no speech content from this audio")
+        raise IngestionError("We couldn't hear any speech in this one.")
     return IngestResult(raw_text=text, language=info.language, segments=segments)
 
 
@@ -103,14 +103,16 @@ def extract_audio(source_path: str) -> str:
             os.remove(audio_path)
         except OSError:
             pass
-        raise IngestionError("ffmpeg timed out converting the audio (120s) -- likely a container/ffmpeg issue")
+        logger.error("ffmpeg timed out after 120s on %s", source_path)
+        raise IngestionError("Reading the audio from this file took too long.")
     logger.info("extract_audio: ffmpeg conversion finished in %.2fs for %s", time.time() - started, source_path)
     if result.returncode != 0:
         try:
             os.remove(audio_path)
         except OSError:
             pass
-        raise IngestionError(f"ffmpeg could not extract audio from the file: {result.stderr[-500:]}")
+        logger.error("ffmpeg failed on %s: %s", source_path, result.stderr[-500:])
+        raise IngestionError("We couldn't read any audio from this file.")
     return audio_path
 
 
@@ -132,7 +134,7 @@ def transcribe_audio(audio_path: str) -> IngestResult:
         except Exception:
             logger.warning("Groq transcription failed for %s", audio_path, exc_info=True)
             if DISABLE_LOCAL_WHISPER_FALLBACK:
-                raise IngestionError("Groq transcription failed and local fallback is disabled on this host")
+                raise IngestionError("We couldn't transcribe this right now. Please try again later.")
 
     logger.info("transcribe_audio: starting local faster-whisper transcription for %s", audio_path)
     result = _transcribe_with_faster_whisper(audio_path)
@@ -142,7 +144,8 @@ def transcribe_audio(audio_path: str) -> IngestResult:
 
 def process_uploaded_file(file_path: str) -> IngestResult:
     if not os.path.exists(file_path):
-        raise IngestionError(f"Uploaded file not found on disk: {file_path}")
+        logger.error("Uploaded file not found on disk: %s", file_path)
+        raise IngestionError("The uploaded file is no longer available. Please upload it again.")
 
     audio_path = extract_audio(file_path)
     try:
@@ -185,11 +188,12 @@ def process_reel_url(url: str) -> IngestResult:
                 info = ydl.extract_info(url, download=True)
                 downloaded_path = ydl.prepare_filename(info)
         except yt_dlp.utils.DownloadError as e:
-            raise IngestionError(f"Could not download this reel: {e}")
+            logger.error("yt-dlp failed for %s: %s", url, e)
+            raise IngestionError("We couldn't download this. It may be private or unsupported.")
         logger.info("process_reel_url: yt-dlp download finished for %s -> %s", url, downloaded_path)
 
         if not os.path.exists(downloaded_path):
-            raise IngestionError("Reel download: expected audio file was not produced")
+            raise IngestionError("We couldn't download this. It may be private or unsupported.")
 
         # Transcribe the downloaded file directly. Groq's Whisper endpoint
         # accepts m4a (and faster-whisper decodes it via PyAV, verified
