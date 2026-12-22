@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { Navigate, useNavigate, useSearchParams } from "react-router-dom";
 import { useAuth } from "../auth/AuthContext";
 import { Marky } from "../components/marky/Marky";
 import { MarkyBubble } from "../components/marky/MarkyBubble";
@@ -11,7 +11,7 @@ import { OnboardingChat } from "./OnboardingChat";
  * did answer before signing in (e.g. with Google), this only saves the answers. */
 export function Preferences() {
   const { themeId } = useTheme();
-  const { refreshUser } = useAuth();
+  const { user, refreshUser } = useAuth();
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
   const [answered] = useState(() => readAnswers().complete);
@@ -28,6 +28,8 @@ export function Preferences() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // A page refresh can land finished users here before their profile has loaded.
+  if (user?.onboarding_completed && !finishing) return <Navigate to="/" replace />;
   if (answered) {
     return (
       <main className="flex min-h-dvh flex-col items-center justify-center gap-6 bg-bg px-5">
