@@ -1,198 +1,150 @@
-import { useState, type FormEvent } from "react";
+import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
+import { Check } from "lucide-react";
 import { useAuth } from "../auth/AuthContext";
-import { GoogleSignInButton } from "../auth/GoogleSignInButton";
-import { ApiError } from "../api/client";
+import { useTheme } from "../theme/ThemeContext";
+import { finishOnboarding, readAnswers } from "../onboarding/answers";
+import { AuthScreen, Field } from "../onboarding/AuthScreen";
+import { BAD_EMAIL, EMAIL_PATTERN, describeAuthError, type AuthErrors } from "../onboarding/authErrors";
 import { isOnboarded } from "../onboarding/onboardingStatus";
-import { Mark } from "../components/Mark";
-
-const FIELD_LABEL = "text-[11px] font-semibold uppercase tracking-widest text-text-secondary";
-const FIELD_INPUT =
-  "bg-transparent border border-text-secondary/25 rounded-lg px-4 py-3 text-text-primary outline-none focus:ring-2 focus:ring-accent focus:border-accent transition-colors";
 
 const USERNAME_PATTERN = /^[a-zA-Z0-9_.]{3,32}$/;
 
+// The same rules the server enforces (app/schemas.py).
+const PASSWORD_RULES = [
+  { label: "8+ characters", error: "Password needs 8 or more.", test: (p: string) => p.length >= 8 },
+  { label: "A capital", error: "Password needs a capital letter.", test: (p: string) => /[A-Z]/.test(p) },
+  { label: "A number", error: "Password needs a number.", test: (p: string) => /[0-9]/.test(p) },
+];
+
+type FieldName = "name" | "username" | "email" | "password";
+
 export function Signup() {
-  const { signup } = useAuth();
+  const { signup, refreshUser } = useAuth();
+  const { themeId } = useTheme();
   const navigate = useNavigate();
-  const [name, setName] = useState("");
-  const [username, setUsername] = useState("");
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [confirmPassword, setConfirmPassword] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [values, setValues] = useState<Record<FieldName, string>>({ name: "", username: "", email: "", password: "" });
+  const [errors, setErrors] = useState<AuthErrors>({});
+  const [active, setActive] = useState<FieldName | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const [submitting, setSubmitting] = useState(false);
 
-  const passwordStrong = /[A-Z]/.test(password) && /[0-9]/.test(password);
-  const passwordsMatch = password === confirmPassword;
-  const usernameValid = USERNAME_PATTERN.test(username);
+  const name = values.name.trim();
+  const email = values.email.trim();
+  const username = values.username.trim();
 
-  async function handleSubmit(e: FormEvent) {
-    e.preventDefault();
-    setError(null);
-    if (!usernameValid) {
-      setError("Username must be 3-32 characters: letters, numbers, underscores, or periods");
-      return;
-    }
-    if (!passwordStrong) {
-      setError("Password must contain at least one uppercase letter and one number");
-      return;
-    }
-    if (!passwordsMatch) {
-      setError("Passwords do not match");
-      return;
-    }
+  const lines: Record<FieldName, string> = {
+    name: name ? `Hi, ${name.split(/\s+/)[0].slice(0, 16)}!` : "What should I call you?",
+    username: "Pick a username.",
+    email: "Your email goes here.",
+    password: "Not looking. Promise.",
+  };
+
+  function fail(next: AuthErrors) {
+    setErrors(next);
+    setAttempt((n) => n + 1);
+  }
+
+  const bind = (field: FieldName) => ({
+    value: values[field],
+    onValue: (value: string) => {
+      setValues((prev) => ({ ...prev, [field]: value }));
+      setErrors((prev) => ({ ...prev, [field]: undefined, form: undefined }));
+    },
+    onActive: (isActive: boolean) => setActive((prev) => (isActive ? field : prev === field ? null : prev)),
+  });
+
+  async function handleSubmit() {
+    const found: AuthErrors = {};
+    if (!username) found.username = "Pick a username.";
+    else if (username.length < 3) found.username = "Username needs 3 or more.";
+    else if (!USERNAME_PATTERN.test(username)) found.username = "Use only letters, numbers, _ and . (32 at most).";
+    if (!EMAIL_PATTERN.test(email)) found.email = BAD_EMAIL;
+    const brokenRule = PASSWORD_RULES.find((rule) => !rule.test(values.password));
+    if (brokenRule) found.password = brokenRule.error;
+    if (Object.keys(found).length > 0) return fail(found);
+
+    setErrors({});
     setSubmitting(true);
     try {
-      const token = await signup(email, password, username, name);
+      const token = await signup(email, values.password, username, name || undefined);
       if (!token.email_verified) {
         navigate("/verify-email", { state: { email } });
-      } else if (!token.onboarding_completed && !isOnboarded()) {
-        navigate("/preferences");
-      } else {
+      } else if (readAnswers().complete) {
+        await finishOnboarding(themeId, refreshUser);
         navigate("/");
+      } else {
+        navigate(token.onboarding_completed || isOnboarded() ? "/" : "/preferences");
       }
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Signup failed");
+      fail(describeAuthError(err));
     } finally {
       setSubmitting(false);
     }
   }
 
   return (
-    <div className="min-h-screen flex flex-col items-center justify-center px-6 py-12 bg-bg">
-      <div className="w-full max-w-sm flex flex-col gap-8">
-        <div className="flex flex-col items-center gap-3 text-center">
-          <Mark size={64} />
-          <h1 className="font-heading text-text-primary text-4xl font-semibold">Pepper AI</h1>
-          <p className="text-text-secondary text-xs font-semibold uppercase tracking-[0.2em] mt-2">
-            Create your account
-          </p>
-        </div>
-
-        <form onSubmit={handleSubmit} className="flex flex-col gap-4">
-          {error && <p className="text-error text-sm">{error}</p>}
-
-          <div className="flex flex-col gap-1.5">
-            <label htmlFor="signup-name" className={FIELD_LABEL}>
-              Full name
-            </label>
-            <input
-              id="signup-name"
-              type="text"
-              placeholder="Name (optional)"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              className={FIELD_INPUT}
-            />
-          </div>
-
-          <div className="flex flex-col gap-1.5">
-            <label htmlFor="signup-username" className={FIELD_LABEL}>
-              Username
-            </label>
-            <input
-              id="signup-username"
-              type="text"
-              required
-              placeholder="yourusername"
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              className={FIELD_INPUT}
-            />
-            {username.length > 0 && !usernameValid && (
-              <p className="text-error text-xs">3-32 characters: letters, numbers, underscores, or periods</p>
-            )}
-          </div>
-
-          <div className="flex flex-col gap-1.5">
-            <label htmlFor="signup-email" className={FIELD_LABEL}>
-              Email address
-            </label>
-            <input
-              id="signup-email"
-              type="email"
-              required
-              placeholder="you@example.com"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              className={FIELD_INPUT}
-            />
-          </div>
-
-          <div className="flex flex-col gap-1.5">
-            <label htmlFor="signup-password" className={FIELD_LABEL}>
-              Password
-            </label>
-            <input
-              id="signup-password"
-              type="password"
-              required
-              minLength={8}
-              placeholder="Min 8 characters"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              className={FIELD_INPUT}
-            />
-            {password.length > 0 && !passwordStrong && (
-              <p className="text-error text-xs">Must include an uppercase letter and a number</p>
-            )}
-          </div>
-
-          <div className="flex flex-col gap-1.5">
-            <label htmlFor="signup-confirm" className={FIELD_LABEL}>
-              Repeat password
-            </label>
-            <input
-              id="signup-confirm"
-              type="password"
-              required
-              placeholder="Repeat password"
-              value={confirmPassword}
-              onChange={(e) => setConfirmPassword(e.target.value)}
-              className={FIELD_INPUT}
-            />
-            {confirmPassword.length > 0 && !passwordsMatch && (
-              <p className="text-error text-xs">Passwords do not match</p>
-            )}
-          </div>
-
-          <button
-            type="submit"
-            disabled={submitting}
-            className="btn-accent font-medium h-12 rounded-full mt-2 disabled:opacity-50"
-          >
-            {submitting ? "Creating account..." : "Create Account"}
-          </button>
-
-          <div className="flex items-center gap-3 my-1">
-            <div className="h-px bg-text-secondary/20 flex-grow" />
-            <span className="text-text-secondary text-[11px] font-semibold uppercase tracking-widest">
-              Or continue with
-            </span>
-            <div className="h-px bg-text-secondary/20 flex-grow" />
-          </div>
-
-          <GoogleSignInButton />
-
-          <p className="text-text-secondary text-sm text-center mt-2">
-            Already have an account?{" "}
-            <Link to="/login" className="text-accent hover:underline">
-              Log In
-            </Link>
-          </p>
-        </form>
-
-        <div className="flex items-center justify-center gap-3 text-text-secondary/60 text-xs">
-          <a href="#" className="hover:text-text-secondary">
-            Terms of Service
-          </a>
-          <span>&bull;</span>
-          <a href="#" className="hover:text-text-secondary">
-            Privacy Policy
-          </a>
-        </div>
-      </div>
-    </div>
+    <AuthScreen
+      title="Create your account"
+      greeting="Let's save your spot."
+      submitLabel="Create account"
+      submitting={submitting}
+      errors={errors}
+      attempt={attempt}
+      typing={active && { field: active, length: values[active].length, line: lines[active] }}
+      onSubmit={handleSubmit}
+      footer={
+        <Link to="/login" className="inline-flex min-h-11 items-center px-3 text-text-primary hover:underline">
+          I already have an account
+        </Link>
+      }
+    >
+      <Field id="signup-name" label="Name (optional)" autoComplete="name" maxLength={80} {...bind("name")} />
+      <Field
+        id="signup-username"
+        label="Username"
+        autoComplete="username"
+        autoCapitalize="none"
+        spellCheck={false}
+        error={errors.username}
+        {...bind("username")}
+      />
+      <Field
+        id="signup-email"
+        label="Email"
+        type="email"
+        autoComplete="email"
+        placeholder="you@example.com"
+        error={errors.email}
+        {...bind("email")}
+      />
+      <Field
+        id="signup-password"
+        label="Password"
+        type="password"
+        autoComplete="new-password"
+        error={errors.password}
+        hint={
+          <ul className="flex flex-wrap gap-x-4 gap-y-1 pt-0.5 text-xs">
+            {PASSWORD_RULES.map((rule) => {
+              const met = rule.test(values.password);
+              return (
+                <li key={rule.label} className={`flex items-center gap-1 ${met ? "text-text-primary" : "text-text-secondary"}`}>
+                  <Check
+                    size={14}
+                    strokeWidth={3}
+                    aria-hidden="true"
+                    className={`transition-opacity ${met ? "text-success" : "opacity-30"}`}
+                  />
+                  {rule.label}
+                  {met && <span className="sr-only">, done</span>}
+                </li>
+              );
+            })}
+          </ul>
+        }
+        {...bind("password")}
+      />
+    </AuthScreen>
   );
 }
